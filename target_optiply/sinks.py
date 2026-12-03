@@ -26,6 +26,18 @@ _promotions_id_cache: Dict[str, str] = {}
 # Sinks share the target state dict, so record outcomes are written under one lock.
 _state_lock = threading.Lock()
 
+# Name prefix of the target's write-pool threads; a progress line names its worker by it.
+WRITE_THREAD_PREFIX = "optiply-write"
+
+
+def _worker_label() -> str:
+    """` | worker N` on a write-pool thread; empty when writes are sequential."""
+    name = threading.current_thread().name
+    if not name.startswith(WRITE_THREAD_PREFIX):
+        return ""
+    return f" | worker {int(name.rpartition('_')[2]) + 1}"
+
+
 class DateTimeEncoder(json.JSONEncoder):
     """JSON encoder for datetime objects."""
 
@@ -49,6 +61,7 @@ class BaseOptiplySink(OptiplySink):
         # Per-thread record context: with write workers several records of this sink are in flight.
         self._record_context = threading.local()
         self._record_number = 0
+        self.logger.info(f"WORKERS -- {self.name}: writing with {self._target.write_mode}")
 
     def process_record(self, record: dict, context: dict) -> None:
         if not self.latest_state:
@@ -115,8 +128,9 @@ class BaseOptiplySink(OptiplySink):
     def upsert_record(self, record: dict, context: dict) -> tuple:
         """Process the record and return (id, success, state_updates).
 
-        Logging: one progress line per write, `<stream> Record: i of Total: n | remoteId: <id>`, plus one
-        error line per failure. Request details (payload, status, error) go to the request CSV.
+        Logging: one progress line per write, `<stream> Record: i of Total: n | remoteId: <id>` (plus
+        `| worker N` with parallel write workers), and one error line per failure. Request details
+        (payload, status, error) go to the request CSV.
         """
         state_updates = {}
         record_id = (record.get("data") or {}).get("id") or record.get("id")
@@ -126,7 +140,7 @@ class BaseOptiplySink(OptiplySink):
         number = getattr(self._record_context, "number", None)
         total = self._target.record_totals.get(self.stream_name)
         progress = f"{self.name} Record: {number}" + (f" of Total: {total}" if total else "")
-        label = f"{progress} | remoteId: {remote_id}"
+        label = f"{progress} | remoteId: {remote_id}{_worker_label()}"
         endpoint = f"{self.endpoint}/{record_id}" if record_id else self.endpoint
         request_row = {
             "stream": self.name, "record": number, "total": total, "remoteId": remote_id,
