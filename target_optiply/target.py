@@ -5,10 +5,12 @@ import logging
 import os
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
 from target_optiply.sinks import (
+    WRITE_THREAD_PREFIX,
     BaseOptiplySink,
     ProductsSink,
     SupplierSink,
@@ -57,6 +59,10 @@ def get_write_workers_from_env() -> int:
     return max(1, min(workers, MAX_WRITE_WORKERS))
 
 
+def describe_workers(workers: int) -> str:
+    return f"{workers} parallel workers" if workers > 1 else "1 worker, sequential"
+
+
 
 
 class TargetOptiply(TargetHotglue):
@@ -75,8 +81,13 @@ class TargetOptiply(TargetHotglue):
         # Records of one stream are written by up to OPTIPLY_WRITE_WORKERS threads; 1 keeps the
         # sequential write path.
         self._write_workers = get_write_workers_from_env()
+        self.write_mode = describe_workers(self._write_workers)
+        self._started = time.monotonic()
+        self.logger.info(f"Config file: {self.config_file}")
+        # Every worker line starts with "WORKERS --" so one search of the job log answers "parallel or not".
         self.logger.info(
-            f"Config file: {self.config_file}; OPTIPLY_WRITE_WORKERS={self._write_workers}"
+            f"WORKERS -- Optiply writes: {self.write_mode} "
+            f"(env OPTIPLY_WRITE_WORKERS={os.environ.get('OPTIPLY_WRITE_WORKERS')!r})"
         )
         # The sink logs its own per-record progress line; the SDK's success line would repeat it.
         self.logger.addFilter(lambda log_record: " processed id: " not in log_record.getMessage())
@@ -85,7 +96,7 @@ class TargetOptiply(TargetHotglue):
         self._request_log = None
         self._request_log_lock = threading.Lock()
         self._write_pool = (
-            ThreadPoolExecutor(max_workers=self._write_workers, thread_name_prefix="optiply-write")
+            ThreadPoolExecutor(max_workers=self._write_workers, thread_name_prefix=WRITE_THREAD_PREFIX)
             if self._write_workers > 1 else None
         )
         self._pending_writes: Dict[Future, Set] = {}
@@ -165,6 +176,11 @@ class TargetOptiply(TargetHotglue):
         """Finish in-flight writes before the SDK snapshots and emits target state."""
         self.flush_writes()
         super().drain_all(is_endofpipe)
+        if is_endofpipe:
+            counts = ", ".join(f"{sink.name} {sink._record_number}" for sink in self._sinks_active.values())
+            self.logger.info(
+                f"WORKERS -- {counts} records in {time.monotonic() - self._started:.1f}s with {self.write_mode}"
+            )
         if is_endofpipe and self._write_pool is not None:
             self._write_pool.shutdown()
         if is_endofpipe and self._request_log is not None:

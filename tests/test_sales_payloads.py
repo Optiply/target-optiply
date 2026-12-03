@@ -196,6 +196,24 @@ def test_progress_line_omits_total_when_input_could_not_be_counted(caplog):
     assert caplog.records[0].getMessage() == "SellOrders Record: 3 | remoteId: o-7"
 
 
+def test_progress_line_names_the_worker_on_a_write_pool_thread(caplog):
+    sink = _sink(SellOrderSink)
+    sink._target.record_totals = {}
+    payload = sink.preprocess_record({"remoteId": "o-7", "placed": "2025-01-01", "totalValue": "1"}, {})
+
+    def write():
+        sink._record_context.number = 3
+        with patch.object(sink, "request_api", new=Mock(return_value=_Response()), create=True):
+            sink.upsert_record(payload, {})
+
+    with caplog.at_level(logging.INFO, logger=sink.logger.name):
+        # ThreadPoolExecutor names its threads "<prefix>_<index from 0>".
+        thread = threading.Thread(target=write, name=f"{_sinks.WRITE_THREAD_PREFIX}_1")
+        thread.start()
+        thread.join()
+    assert caplog.records[0].getMessage() == "SellOrders Record: 3 | remoteId: o-7 | worker 2"
+
+
 def test_sell_order_remote_id_is_sdk_external_id_and_stays_in_optiply_payload():
     sink = _sink(SellOrderSink)
     payload = sink.preprocess_record(
@@ -301,7 +319,9 @@ def test_export_details_count_skipped_records_as_existing():
     fake_modules = {
         "target_hotglue": target_hotglue,
         "target_hotglue.target": _module("target_hotglue.target", TargetHotglue=object),
-        "target_optiply.sinks": _module("target_optiply.sinks", **{n: object for n in sink_names}),
+        "target_optiply.sinks": _module(
+            "target_optiply.sinks", WRITE_THREAD_PREFIX="optiply-write", **{n: object for n in sink_names}
+        ),
     }
     target_path = Path(__file__).resolve().parents[1] / "target_optiply" / "target.py"
     spec = importlib.util.spec_from_file_location("_test_target_optiply_target", target_path)
